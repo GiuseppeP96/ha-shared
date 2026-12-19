@@ -8,6 +8,7 @@ targets="
 $root/ha-aermec-minimodbus10/custom_components/aermec_minimodbus10
 $root/ha-aermec-vmf-e6/custom_components/aermec_vmf_e6
 $root/ha-temperature-collector/custom_components/temperature_collector
+$root/ha-waveshare-modbus-relay/custom_components/waveshare_modbus_relay
 "
 status=0
 for target in $targets; do
