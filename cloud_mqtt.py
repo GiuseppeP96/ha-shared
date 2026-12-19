@@ -19,6 +19,7 @@ from dataclasses import dataclass
 import json
 import logging
 import os
+import re
 import ssl
 from typing import Any
 
@@ -29,6 +30,7 @@ from homeassistant.core import Event, HomeAssistant, callback
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.json import json_dumps
+from homeassistant.helpers.storage import Store
 from homeassistant.helpers.selector import (
     TextSelector,
     TextSelectorConfig,
@@ -51,6 +53,8 @@ OPT_DISCOVERY = "mqtt_discovery_prefix"
 DEFAULT_PORT = 8883
 DEFAULT_PREFIX = "ha_bridge"
 DEFAULT_DISCOVERY = "homeassistant"
+
+MIRRORS_KEY = "cloud_mqtt_mirrors"
 
 MIRRORED_DOMAINS = frozenset(
     {"sensor", "binary_sensor", "climate", "switch", "number", "button", "select"}
@@ -141,11 +145,46 @@ class MqttOptionsFlow(OptionsFlowWithReload):
             if error := await async_validate_mqtt(self.hass, user_input):
                 errors["base"] = error
             else:
+                old = settings_from_options(self.config_entry.options)
+                if old is not None and old != settings_from_options(user_input):
+                    # Disabled, or moved to another broker/prefix: clean up the old place.
+                    await async_withdraw(
+                        self.hass, self.config_entry.entry_id, self.config_entry.domain, old
+                    )
                 return self.async_create_entry(data={**self.config_entry.options, **user_input})
         return self.async_show_form(
             step_id="mqtt", errors=errors,
             data_schema=mqtt_schema(user_input if user_input is not None else self.config_entry.options),
         )
+
+
+async def async_withdraw(
+    hass: HomeAssistant, entry_id: str, namespace: str, settings: MqttSettings
+) -> None:
+    """Remove every retained topic of this config entry from the broker.
+
+    This deletes the entities on the remote Home Assistant. A broker that cannot be
+    reached is logged and skipped: the retained topics then stay on the broker.
+    """
+    store: Store[dict[str, list[str]]] = Store(hass, 1, f"{namespace}_cloud_mqtt_{entry_id}")
+    topics = set((await store.async_load() or {}).get("topics", []))
+    running = hass.data.get(MIRRORS_KEY, {}).get(entry_id)
+    if running is not None:  # its newest topics may not be on disk yet
+        topics |= running._topics
+    node = f"{namespace}_{entry_id}"
+    topics.add(f"{settings.prefix}/{node}/availability")
+    link = MqttLink(hass, settings, f"ha_bridge_clear_{node}", f"{settings.prefix}/{node}/availability",
+                    announce=False)
+    try:
+        if error := await link.async_test():
+            _LOGGER.warning("MQTT mirror: broker unreachable (%s); remote entities were not removed", error)
+            return
+        if not await link.async_clear(sorted(topics)):
+            _LOGGER.warning("MQTT mirror: not every retained topic could be cleared")
+            return
+        await store.async_remove()
+    finally:
+        await link.async_stop()
 
 
 def _build_ssl_context(settings: MqttSettings) -> ssl.SSLContext:
@@ -166,7 +205,7 @@ class MqttLink:
         client_id: str,
         availability_topic: str,
         on_connected: Callable[[], None] | None = None,
-        on_message: Callable[[str, bytes], None] | None = None,
+        on_message: Callable[[str, bytes, bool], None] | None = None,
         subscriptions: tuple[str, ...] = (),
         announce: bool = True,
     ) -> None:
@@ -214,7 +253,9 @@ class MqttLink:
 
     def _paho_message(self, _client: Any, _userdata: Any, message: Any) -> None:
         if self._on_message is not None:
-            self.hass.loop.call_soon_threadsafe(self._on_message, message.topic, bytes(message.payload))
+            self.hass.loop.call_soon_threadsafe(
+                self._on_message, message.topic, bytes(message.payload), bool(message.retain)
+            )
 
     @callback
     def _connected(self) -> None:
@@ -257,6 +298,20 @@ class MqttLink:
         if self._client is not None and self.connected:
             self._client.publish(topic, payload, qos=1, retain=retain)
 
+    async def async_clear(self, topics: list[str]) -> bool:
+        """Publish an empty retained payload on every topic and wait for the broker."""
+        client = self._client
+        if client is None or not self.connected:
+            return False
+
+        def _clear() -> bool:
+            infos = [client.publish(topic, b"", qos=1, retain=True) for topic in topics]
+            for info in infos:
+                info.wait_for_publish(5)
+            return all(info.is_published() for info in infos)
+
+        return bool(await self.hass.async_add_executor_job(_clear))
+
     async def async_stop(self) -> None:
         client, self._client = self._client, None
         if client is None:
@@ -295,6 +350,8 @@ class EntityMirror:
             on_connected=self._resync, on_message=self._handle_message,
             subscriptions=(f"{self.base}/+/set/+",),
         )
+        self._store: Store[dict[str, list[str]]] = Store(hass, 1, f"{namespace}_cloud_mqtt_{entry.entry_id}")
+        self._topics: set[str] = set()  # every topic ever published retained, for withdrawal
         self._published: dict[str, str] = {}
         self._announced: dict[str, str] = {}  # registry id -> discovery topic
         self._with_state: set[str] = set()  # announced after the entity had a state
@@ -303,6 +360,8 @@ class EntityMirror:
     # --- lifecycle -------------------------------------------------------------
 
     async def async_start(self) -> None:
+        self._topics = set((await self._store.async_load() or {}).get("topics", []))
+        self.hass.data.setdefault(MIRRORS_KEY, {})[self.entry.entry_id] = self
         self._unsub.append(self.hass.bus.async_listen(EVENT_STATE_CHANGED, self._state_changed))
         self._unsub.append(
             self.hass.bus.async_listen(er.EVENT_ENTITY_REGISTRY_UPDATED, self._registry_updated)
@@ -313,7 +372,14 @@ class EntityMirror:
         for unsub in self._unsub:
             unsub()
         self._unsub.clear()
+        self.hass.data.get(MIRRORS_KEY, {}).pop(self.entry.entry_id, None)
+        await self._store.async_save({"topics": sorted(self._topics)})
         await self.link.async_stop()
+
+    def _remember(self, *topics: str) -> None:
+        if not self._topics.issuperset(topics):
+            self._topics.update(topics)
+            self._store.async_delay_save(lambda: {"topics": sorted(self._topics)}, 10)
 
     # --- registry helpers ------------------------------------------------------
 
@@ -375,14 +441,17 @@ class EntityMirror:
     def _announce(self, entry: er.RegistryEntry) -> None:
         state = self.hass.states.get(entry.entity_id)
         caps: dict[str, Any] = {**(entry.capabilities or {}), **(dict(state.attributes) if state else {})}
-        topic = f"{self.settings.discovery_prefix}/{entry.domain}/{self.node}/{entry.id}/config"
+        # Same identity the former Node-RED bridge used, so the remote entities keep their ids.
+        unique = "ha_bridge_" + re.sub(r"[^a-zA-Z0-9_]", "_", entry.entity_id)
+        topic = f"{self.settings.discovery_prefix}/{entry.domain}/{unique}/config"
         state_topic = self._topic(entry.id, "state")
 
         def set_topic(field: str) -> str:
             return self._topic(entry.id, f"set/{field}")
 
         config: dict[str, Any] = {
-            "unique_id": f"{self.node}_{entry.unique_id}",
+            "unique_id": unique,
+            "default_entity_id": entry.entity_id,
             "name": entry.name or entry.original_name,
             "availability": [
                 {"topic": self.availability_topic},
@@ -451,7 +520,11 @@ class EntityMirror:
             config.update(action_topic=state_topic, action_template="{{ value_json.attrs.hvac_action }}")
         else:  # pragma: no cover - guarded by MIRRORED_DOMAINS
             return
+        previous = self._announced.get(entry.id)
+        if previous is not None and previous != topic:
+            self.link.publish(previous, "", retain=True)  # the entity was renamed
         self._announced[entry.id] = topic
+        self._remember(topic, state_topic, self._topic(entry.id, "availability"))
         if state is not None:
             self._with_state.add(entry.id)
         self.link.publish(topic, json.dumps(config), retain=True)
@@ -513,6 +586,8 @@ class EntityMirror:
         for reg_id, topic in list(self._announced.items()):
             if reg_id not in live:
                 self.link.publish(topic, "", retain=True)
+                self.link.publish(self._topic(reg_id, "state"), "", retain=True)
+                self.link.publish(self._topic(reg_id, "availability"), "", retain=True)
                 del self._announced[reg_id]
                 self._with_state.discard(reg_id)
                 self._published.pop(reg_id, None)
@@ -520,7 +595,9 @@ class EntityMirror:
     # --- commands --------------------------------------------------------------
 
     @callback
-    def _handle_message(self, topic: str, payload: bytes) -> None:
+    def _handle_message(self, topic: str, payload: bytes, retained: bool) -> None:
+        if retained:
+            return  # a retained command would be replayed after every reconnect
         parts = topic.removeprefix(self.base + "/").split("/")
         if len(parts) != 3 or parts[1] != "set":
             return
