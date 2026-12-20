@@ -10,6 +10,7 @@ $root/ha-aermec-vmf-e6/custom_components/aermec_vmf_e6
 $root/ha-temperature-collector/custom_components/temperature_collector
 $root/ha-waveshare-modbus-relay/custom_components/waveshare_modbus_relay
 $root/ha-modbus-energy-meter/custom_components/modbus_energy_meter
+$root/ha-clivet-ckn-xhe2i/custom_components/clivet_ckn_xhe2i
 "
 status=0
 for target in $targets; do
